@@ -1,0 +1,7 @@
+# SHA-256 of the prebuilt Android recorder files that ship in android/.local/attach/ (`witness doctor` checks them).
+# Built 2026-12-13 21:37 by android/attach/build.sh from android/recorder/src/main and android/attach/agent.c as of
+# source commit 3268b5fc (the same sources as in this tree). A rebuild of your own differs: doctor then only warns.
+# Check by hand from the tree's root: shasum -a 256 -c android/prebuilt.sha256 (or sha256sum -c), comment lines aside.
+ba67069641b69bca80c058d1e33266ef9dcbb9893e85db4f687f69f00d69146b  android/.local/attach/libledgeragent.so
+cfe68472aac71f43f656a6a864201330d0fe0f3c170cea4f55c2e5d611356e10  android/.local/attach/libledgeragent-armv7.so
+d40c967c468320ca1550f7632fb8621e634cb0a764fecf895cfd68f7fcb5944e  android/.local/attach/ledger-dex.jar

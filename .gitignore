@@ -1,0 +1,10 @@
+__pycache__/
+build/
+android/.gradle/
+android/**/build/
+android/.local/attach/*.o
+android/.local/attach/recorder.jar
+android/.local/attach/stdio.h
+field/
+*.egg-info/
+.witness/

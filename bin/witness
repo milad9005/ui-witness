@@ -1,0 +1,4 @@
+#!/bin/sh
+# The witness: a drop-in agent-device launcher that also records a tape of every UI action (bin/witness.py).
+here=$(cd "$(dirname "$0")" && pwd)
+exec python3 -I "$here/witness.py" "$@"

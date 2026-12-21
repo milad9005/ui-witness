@@ -1,0 +1,14 @@
+{
+  "name": "ui-witness",
+  "owner": {
+    "name": "milad9005"
+  },
+  "description": "The witness's Claude Code plugin: rules and a context hook for mobile QA agents.",
+  "plugins": [
+    {
+      "name": "mobile-qa-witness",
+      "source": "./plugin",
+      "description": "Rules and a context hook for mobile QA agents that work through the witness."
+    }
+  ]
+}

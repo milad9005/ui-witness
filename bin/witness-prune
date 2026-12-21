@@ -1,0 +1,164 @@
+#!/usr/bin/env python3
+"""Deletes old witness runs of one home: <home>/runs/<YYYYmmdd-HHMMSS>-<verb> folders, nothing else.
+
+  witness prune [--home DIR | --label LABEL] [--keep N] [--older-than DAYS] [--yes] [--list]
+  (bin/witness-prune: the same, run by hand)
+
+A dry run unless --yes: it says what it would delete and how much space that frees. At least one of:
+  --keep N            keep the newest N runs (by the time in their names)
+  --older-than DAYS   delete only runs older than that
+Both: a run goes only when it is outside the newest N and older than DAYS.
+
+Never deleted:
+  - a run named (by its time, YYYYmmdd-HHMMSS) anywhere in <home>/outcomes.jsonl, in a file under <home>/reports/,
+    in LOG.md beside the home or in <home>/.witness-state.json (the witness's last settled picture);
+  - a run younger than an hour (one may be in the middle of its step);
+  - anything whose name does not start with a run's time (runs/.dev, runs/.ledgers, ...), a symbolic link, and
+    anything outside <home>/runs.
+--list: every run it deletes (or would), one per line.
+The home: --home, else the witness's home for --label (--lead: its old name; default $WITNESS_LABEL, else $WITNESS_LEAD),
+resolved as the witness does (WITNESS_HOME, the config file, else ./.witness; with a label, its subfolder).
+The witness runs it by itself with WITNESS_KEEP=N (at most once an hour, in the background; log: runs/.prune.log).
+"""
+import argparse
+import os
+import re
+import shutil
+import sys
+import time
+from pathlib import Path
+
+LAB = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(LAB / "bin"))
+import witness  # noqa: E402  (the home, as the witness resolves it)
+RUN = re.compile(r"^(\d{8}-\d{6})(-[\w.-]*)?$")
+STAMP = re.compile(r"(?<!\d)(\d{8}-\d{6})(?!\d)")
+YOUNGEST = 3600  # seconds: a run younger than this is never deleted
+
+
+def referenced(home_dir, field):
+    """The run times (YYYYmmdd-HHMMSS) named in the home's outcomes, reports, the field log and the witness's state."""
+    sources = [home_dir / "outcomes.jsonl", home_dir / ".witness-state.json", field / "LOG.md"]
+    reports = home_dir / "reports"
+    if reports.is_dir():
+        sources += [path for path in reports.rglob("*") if path.is_file()]
+    stamps = set()
+    for path in sources:
+        try:
+            stamps.update(STAMP.findall(path.read_text(errors="replace")))
+        except OSError:
+            continue
+    return stamps
+
+
+def stamp_time(stamp):
+    try:
+        return time.mktime(time.strptime(stamp, "%Y%m%d-%H%M%S"))
+    except ValueError:
+        return None
+
+
+def size_of(path, seen):
+    """The bytes of the files under `path`, a file counted once however many runs link it (a reused "before" picture is
+    a hard link to the last step's final one; seen: the (device, inode) pairs counted already)."""
+    total = 0
+    for root, _dirs, files in os.walk(path):
+        for name in files:
+            try:
+                info = os.lstat(os.path.join(root, name))
+            except OSError:
+                continue
+            if (info.st_dev, info.st_ino) not in seen:
+                seen.add((info.st_dev, info.st_ino))
+                total += info.st_size
+    return total
+
+
+def human(size):
+    for unit in ("B", "KB", "MB", "GB"):
+        if size < 1024 or unit == "GB":
+            return f"{size:.1f} {unit}" if unit != "B" else f"{size} B"
+        size /= 1024
+
+
+def plan(runs, keep, older_than, protected, now):
+    """(to delete, protected that would otherwise go): run folders, oldest first."""
+    named = sorted((path for path in runs.iterdir() if RUN.match(path.name)), key=lambda path: path.name)
+    delete, spared = [], []
+    for index, path in enumerate(named):
+        newest = len(named) - index  # (1: the newest run)
+        at = stamp_time(RUN.match(path.name).group(1))
+        if at is None or path.is_symlink() or not path.is_dir():
+            continue
+        if keep is not None and newest <= keep:
+            continue
+        if older_than is not None and now - at <= older_than * 86400:
+            continue
+        if RUN.match(path.name).group(1) in protected or now - at < YOUNGEST:
+            spared.append(path)
+            continue
+        delete.append(path)
+    return named, delete, spared
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(prog="witness prune", description="Deletes old witness runs of one home (a dry run unless --yes).")
+    label, variable = witness.label_of(os.environ)
+    parser.add_argument("--label", "--lead", dest="label", default=label,
+                        help="the label (WITNESS_LABEL) whose home to prune; --lead: its old name")
+    parser.add_argument("--home", help="the witness's home whose runs to prune (default: the label's, as the witness resolves it)")
+    parser.add_argument("--keep", type=int)
+    parser.add_argument("--older-than", type=float, dest="older_than", metavar="DAYS")
+    parser.add_argument("--yes", action="store_true", help="delete (default: a dry run)")
+    parser.add_argument("--dry-run", action="store_true", help="the default; overrides --yes")
+    parser.add_argument("--list", action="store_true")
+    args = parser.parse_args(argv)
+
+    if args.keep is None and args.older_than is None:
+        parser.error("say what to keep: --keep N and/or --older-than DAYS")
+    if (args.keep is not None and args.keep < 0) or (args.older_than is not None and args.older_than < 0):
+        parser.error("--keep and --older-than want a number of 0 or more")
+    if args.home:
+        home_dir = Path(args.home).expanduser().resolve()
+    else:
+        given = any(arg.split("=", 1)[0] in ("--label", "--lead") for arg in argv)
+        home, why = witness.label_home(args.label, variable="--label" if given else variable)
+        if home is None:
+            parser.error(why)
+        home_dir = home.resolve()
+    field = home_dir.parent
+    name = args.label or home_dir.name
+    runs = home_dir / "runs"
+    if runs.is_symlink() or not runs.is_dir():
+        print(f"witness-prune {name}: no runs folder ({runs})")
+        return 0
+    runs = runs.resolve()
+    named, delete, spared = plan(runs, args.keep, args.older_than, referenced(home_dir, field), time.time())
+    really = args.yes and not args.dry_run
+    freed, deleted, failed, seen = 0, 0, [], set()
+    for path in delete:
+        if path.resolve().parent != runs:  # (never anything outside <home>/runs)
+            continue
+        size = size_of(path, seen)
+        if args.list:
+            print(path)
+        if really:
+            try:
+                shutil.rmtree(path)
+            except OSError as failure:
+                failed.append(f"{path.name}: {failure.strerror or failure}")
+                continue
+        freed += size
+        deleted += 1
+    print(f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')} witness-prune {name}: {len(named)} runs; "
+          f"{'deleted' if really else 'would delete'} {deleted} ({human(freed)}); "
+          f"{len(spared)} kept that are referenced (outcomes, reports, field log, state) or younger than an hour")
+    for line in failed[:5]:
+        print(f"could not delete {line}", file=sys.stderr)
+    if not really and deleted:
+        print("dry run: nothing was deleted (add --yes to delete)")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
