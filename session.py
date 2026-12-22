@@ -141,7 +141,13 @@ class Cut:
     at the next action's marker (trim_at_next_marker). fixed(): the step calls it once its final picture is fixed
     (settled, or taken again after the cut); on_fixed(early) is then called once, as soon as both happened (early:
     the cut came before the final picture was fixed). A step with CUT None (session.py's own, the sync witness) is
-    never cut."""
+    never cut.
+
+    set(private=True): the next command is a WITNESS=0 one (a private screen): the ledger's size is measured first
+    (MEASURE, which the step sets once it watches the ledger) and the ledger kept for the step ends there (`limit`,
+    private_limit), since no marker of the next command will come to end it; the step's end check is not made. The
+    caller runs the private command only once on_fixed was called, so whatever the step captured before that moment
+    shows the screen before it."""
 
     def __init__(self, on_fixed=None):
         self.event = threading.Event()
@@ -151,8 +157,20 @@ class Cut:
         self.told = False
         self.on_fixed = on_fixed
         self.lock = threading.Lock()
+        self.private = False
+        self.limit = None
 
-    def set(self):
+    def set(self, private=False):
+        if self.event.is_set():
+            return
+        if private:
+            # (before the event: a fetch that sees the cut also sees the limit; unknown: 0, nothing is kept)
+            try:
+                size = MEASURE() if MEASURE else -1
+            except Exception:  # noqa: BLE001
+                size = -1
+            self.limit = size if isinstance(size, int) and size >= 0 else 0
+            self.private = True
         with self.lock:
             if self.event.is_set():
                 return
@@ -186,10 +204,82 @@ class Cut:
 
 
 CUT = None  # a Cut while bin/witness runs a step in the background
+MEASURE = None  # (the step under way: its ledger's size now, for a Cut by a WITNESS=0 command)
 
 
 def cut_now():
     return CUT is not None and CUT.is_set()
+
+
+def private_limit():
+    """The ledger's size when a WITNESS=0 command cut the step (the ledger kept ends there), else None."""
+    return CUT.limit if CUT is not None and CUT.is_set() and CUT.private else None
+
+
+def kept_until(data, start, limit):
+    """The ledger bytes `data` (from the ledger's offset `start` on) up to the ledger's size `limit`, ending with a
+    whole line; limit None: all of them."""
+    if limit is None:
+        return data
+    data = data[:max(0, limit - start)]
+    return data[:data.rfind(b"\n") + 1]
+
+
+# After a WITNESS=0 command (a private screen), the ledger a step keeps starts at its own marker for this long: the
+# recorder records on between commands, and the seconds kept from before a marker (HISTORY, IOS_HISTORY, the "before"
+# picture's) may hold the private screen
+PRIVATE_HISTORY = 120.0
+# (a window whose end was never written, its command stopped: as if it lasted this long)
+PRIVATE_OPEN = 600.0
+
+
+def after_private(private, now=None):
+    """Whether a WITNESS=0 command ran less than PRIVATE_HISTORY ago (or runs still). private: the windows bin/witness
+    keeps, [Mac time it began, ended (None: not yet), recorder clock (CLOCK_UPTIME_RAW) it began, ended]."""
+    now = time.time() if now is None else now
+    for window in private or ():
+        try:
+            began, ended = float(window[0]), window[1]
+            ended = began + PRIVATE_OPEN if ended is None else float(ended)
+        except (TypeError, ValueError, IndexError):
+            return True  # (a window that cannot be read: as if it were recent)
+        if ended > now - PRIVATE_HISTORY:
+            return True
+    return False
+
+
+def private_spans(private):
+    """The windows' spans on the simulator recorder's clock (CLOCK_UPTIME_RAW): [(began, ended or None), ...]."""
+    spans = []
+    for window in private or ():
+        try:
+            spans.append((float(window[2]), None if window[3] is None else float(window[3])))
+        except (TypeError, ValueError, IndexError):
+            continue
+    return spans
+
+
+def in_spans(moment, spans):
+    return any(began <= moment and (ended is None or moment <= ended) for began, ended in spans)
+
+
+def from_own_marker(data):
+    """(a step soon after a WITNESS=0 command) The ledger lines `data` (from the size just before the step's marker)
+    from the keyframe the recorder wrote at the marker on (else from the marker): nothing of what came before it."""
+    at = 0
+    lines = []
+    for line in data.split(b"\n"):
+        lines.append((at, line))
+        at += len(line) + 1
+    for index, (offset, line) in enumerate(lines):
+        if line.startswith(b'{"ev"') and b'"kind":"action"' in line:
+            start = offset
+            for back in range(index - 1, max(-1, index - 6), -1):
+                if b'"key":1' in lines[back][1]:
+                    start = lines[back][0]
+                    break
+            return data[start:]
+    return data
 
 
 def pause(seconds):
@@ -844,12 +934,15 @@ def ios_moved_since(bundle, size):
 IOS_HISTORY = 30.0
 
 
-def ios_part(path, since, cut_t, cache=None):
+def ios_part(path, since, cut_t, cache=None, limit=None, spans=(), through=0):
     """(the ledger to keep for a step, the part from the size `since` on): the simulator ledger at `path` with every
     frame written before the recorder time `cut_t` replaced by one keyframe ("key": 1, the elements as those frames left
     them, at the time of the last of them), every other line kept in its place. cut_t None: the whole ledger.
     cache: a file where the replay is kept for the next step (the ledger only grows; its header says which one it is),
-    so a step replays only what was written since the last one's cut."""
+    so a step replays only what was written since the last one's cut. limit: the ledger up to that size only (a step
+    cut by a WITNESS=0 command). spans: the WITNESS=0 commands' spans on the recorder's clock (private_spans): a line
+    other than a frame from before `cut_t` in one of them is not kept (a touch on a private screen). through: every
+    line before that size is taken as before `cut_t`, whatever its time (a step soon after a WITNESS=0 command)."""
     with open(path, "rb") as ledger:
         head = ledger.readline()
         replay = {"head": head.decode(errors="replace"), "offset": len(head), "t": None, "state": {}, "meta": [], "last": None}
@@ -863,6 +956,8 @@ def ios_part(path, since, cut_t, cache=None):
                 pass
         ledger.seek(replay["offset"])
         data = ledger.read()
+    if limit is not None:
+        data = data[:max(0, limit - replay["offset"])]
     data = data[:data.rfind(b"\n") + 1]  # (a line still being written belongs to the next step)
     part = data[since - replay["offset"]:] if since >= replay["offset"] else data
     if cut_t is None or not head.startswith(b'{"hdr"'):
@@ -879,9 +974,14 @@ def ios_part(path, since, cut_t, cache=None):
                 row = None
             if not isinstance(row, dict) or "hdr" in row:
                 return None, part  # (a torn line or a second header: no keyframe is made from it)
+            before = replay["offset"] + at < through
             if "f" in row:
                 if not isinstance(row.get("t"), (int, float)) or row["t"] >= cut_t:
-                    break
+                    if not before:
+                        break
+                    if not isinstance(row.get("t"), (int, float)):
+                        at = end
+                        continue
                 if row.get("key"):
                     state = {}
                 for layer in row.get("new", []):
@@ -894,9 +994,10 @@ def ios_part(path, since, cut_t, cache=None):
                 last = {key: row[key] for key in ("f", "t", "tt", "now") if key in row}
             else:
                 moment = row["ev"].get("t") if isinstance(row.get("ev"), dict) else None
-                if isinstance(moment, (int, float)) and moment >= cut_t:
+                if isinstance(moment, (int, float)) and moment >= cut_t and not before:
                     break
-                meta.append(line.decode(errors="replace").rstrip("\n"))
+                if not (isinstance(moment, (int, float)) and in_spans(moment, spans)):
+                    meta.append(line.decode(errors="replace").rstrip("\n"))
         at = end
     if cache is not None:
         try:
@@ -1060,7 +1161,7 @@ def screen_flags(path):
 
 
 def step(platform, app, out, action, say=print, perform=None, ocr=True, tape_env=None, timings=None, probe=None, previous=None, left=None,
-         before_shot=None, screencap=False, ended=None, typed=None, notices=None):
+         before_shot=None, screencap=False, ended=None, typed=None, notices=None, private=None):
     """One step; returns what tape.py printed (the tape), or the end of its error output.
 
     say: where the step's remarks go (print by default). perform(action): runs the action and returns
@@ -1072,6 +1173,8 @@ def step(platform, app, out, action, say=print, perform=None, ocr=True, tape_env
     they are hidden (HIDDEN) in the marker, action.txt and outcome.txt; fill's marker always hides them (its field is
     not known before the action).
     notices: a list the step adds a line to for each error the recorder wrote into this step's part of the ledger.
+    private: the WITNESS=0 commands' windows (bin/witness; after_private): soon after one, the ledger kept starts at
+    this step's marker (none of the seconds before it), and a simulator ledger's other lines from them are not kept.
     Android only (bin/witness): probe: android_probe(app, since=previous["size"]) taken just before (else the step
     takes its own); previous: what the last step's `left` held (its settled picture may serve as this step's
     "before"); left: a dict the step fills for the next step (empty when its settled picture cannot serve);
@@ -1119,6 +1222,8 @@ def step(platform, app, out, action, say=print, perform=None, ocr=True, tape_env
     verb = next((word for word in action if word in TYPING), None) if typed else None
     # where this step's part of the ledger begins, and what the fetch needs to find it (set at the marker)
     mark = {"since": None, "said": None, "t": None, "before_t": None, "keep": -1, "look": HISTORY, "skew": 0.0}
+    fresh = after_private(private)
+    spans = private_spans(private)
 
     def fetch():
         if android:
@@ -1130,9 +1235,14 @@ def step(platform, app, out, action, say=print, perform=None, ocr=True, tape_env
         cut_t = None
         if found and isinstance(found.get("t"), (int, float)):
             cut_t = found["t"] - IOS_HISTORY if mark["before_t"] is None else min(found["t"] - IOS_HISTORY, mark["before_t"])
-        kept, part = ios_part(path, since, cut_t, ios_replay(app))
+            if fresh:
+                cut_t = found["t"]  # (soon after a WITNESS=0 command: the elements as they are at the marker, no history)
+        limit = private_limit()
+        kept, part = ios_part(path, since, cut_t, ios_replay(app), limit, spans, since if fresh else 0)
         if kept is None:
-            kept, part = ios_part(path, since, None)
+            if fresh or spans:
+                raise Stop("the ledger could not be kept without what a WITNESS=0 command showed (not recorded)")
+            kept, part = ios_part(path, since, None, limit=limit)
         (out / "ledger.jsonl").write_bytes(kept)
         mark["kept"] = kept
         check(part)
@@ -1186,9 +1296,11 @@ def step(platform, app, out, action, say=print, perform=None, ocr=True, tape_env
         since = mark["since"]
         got = fetch_part(mark["t"])
         if got is None:
-            data = fetch_whole()
+            data = kept_until(fetch_whole(), 0, private_limit())
+            if fresh and 0 < since <= len(data):
+                data = data[:data.find(b"\n") + 1] + from_own_marker(data[since:])
             (out / "ledger.jsonl").write_bytes(data)
-            check(data[since:] if len(data) >= since else data)
+            check(data[since:] if len(data) >= since and not fresh else data)
             return
         head, start, tail, nomatch = got
         part = tail[max(0, since - start):]
@@ -1213,6 +1325,14 @@ def step(platform, app, out, action, say=print, perform=None, ocr=True, tape_env
             if start != 0:
                 tail, start = fetch_whole(), 0
             part = tail[since:] if len(tail) >= since else tail
+        if private_limit() is not None:
+            # (cut by a WITNESS=0 command: the ledger as it was at the cut)
+            tail = kept_until(tail, start, private_limit())
+            part = tail[max(0, since - start):]
+        if fresh and start < since:
+            # (soon after a WITNESS=0 command: the ledger from this step's marker on)
+            part = from_own_marker(part)
+            tail, start = part, since
         (out / "ledger.jsonl").write_bytes(tail if start == 0 else head.rstrip(b"\n") + b"\n" + tail)
         if start < since and found and b'"key":1' in part[:4_000_000]:
             # (the ledger from the marker on, for a tape.py that cannot read the seconds before it: see convert)
@@ -1442,6 +1562,10 @@ def step(platform, app, out, action, say=print, perform=None, ocr=True, tape_env
     lap("marker")
     if android:
         watch = LedgerWatch(app, mark["since"])
+    # (a WITNESS=0 command that cuts this step: the ledger's size at that moment, on Android as the watch last
+    # reported it, never more than the size then)
+    global MEASURE
+    MEASURE = (lambda: watch.snapshot()[0] if watch.working() else size()) if android else size
     awake = KeepAwake(probe["timeout"]) if android else None
     try:
         return settle_and_convert(platform, app, out, action, say, perform, reading, reader, reading_before, tape_env, timings, lap, timed,
@@ -1676,7 +1800,11 @@ def settle_and_convert(platform, app, out, action, say, perform, reading, reader
             left.update({"pid": probe["pid"], "size": snapshot[0], "png": str(out / "final.png"), "at": first_ended,
                          "t": round(clock + (mark or {}).get("skew", 0.0) + first_ended, 4), "ledger": str(out / "ledger.jsonl"),
                          "ocr": str(out / "final.ocr.json") if (out / "final.ocr.json").exists() else None})
-    if end_check:
+    if end_check and private_limit() is not None:
+        # (cut by a WITNESS=0 command: what is in front now, and the log since, are not this step's to say)
+        end_check.kill()
+        end_check.wait()
+    elif end_check:
         ended.update(android_end(app, probe["pid"], end_check, marked_wall))
         lap("end_check")
     return printed
@@ -1753,7 +1881,9 @@ def android_log(app, since_wall, kind):
 
 if __name__ == "__main__":
     platform, verb, app, *rest = sys.argv[1:]
-    os.environ["WITNESS"] = "0"  # (when AGENT_DEVICE is bin/witness, it then only passes the commands through)
+    # (when AGENT_DEVICE is bin/witness, it then only passes the commands through: WITNESS_INNER, they are this
+    # step's own, not private commands)
+    os.environ.update(WITNESS="0", WITNESS_INNER="1")
     if not DEVICE or not os.access(DEVICE, os.X_OK):
         sys.exit("Set AGENT_DEVICE to the launcher device_open returned for this device.")
     # (the witness's config file, e.g. this lab's allow-list and gate: defaults under the environment)

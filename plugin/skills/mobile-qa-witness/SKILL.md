@@ -63,7 +63,8 @@ on what an action led to, run `witness last --wait` before the next action, or u
 ## Privacy
 
 - Prefix with `WITNESS=0` every command that opens, acts on or leaves a screen with personal data (an account or
-  settings screen showing an e-mail, a payment form): `WITNESS=0 $AGENT_DEVICE press @e7`. Nothing is recorded.
+  settings screen showing an e-mail, a payment form): `WITNESS=0 $AGENT_DEVICE press @e7`. No run, tape or
+  report keeps it (the recorder's own working ledger still does: README, Privacy).
 - Type only test passwords. A password field's text is hidden where the recorder can see it, not inside a web view.
 - Run dirs, tapes and pictures stay on the machine: do not paste them into PRs, tickets or external tools; quote the
   one or two lines that matter instead.

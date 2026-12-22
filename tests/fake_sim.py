@@ -60,6 +60,9 @@ elif args[:2] == ["simctl", "io"] and "screenshot" in args:
     if os.environ.get("FAKE_SIMSHOT") == "fail":
         sys.exit("fake simctl io: no screenshot")
     shutil.copy(Path(__file__).parent / "fixtures/screen.png", args[-1])
+    if (phone / "screen-text").exists():
+        with open(args[-1], "ab") as picture:
+            picture.write((phone / "screen-text").read_bytes())  # (fake_device.py's FAKE_SHOW: the screen shows it)
 elif args[:2] == ["simctl", "launch"]:
     bundle = args[-1]
     app = phone / bundle

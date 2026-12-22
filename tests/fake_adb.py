@@ -218,6 +218,8 @@ elif command[0] == "screencap":
         sys.exit("screencap: failed")
     if "-p" in command:
         out.write((Path(__file__).parent / "fixtures/screen.png").read_bytes())
+        if (phone / "screen-text").exists():
+            out.write((phone / "screen-text").read_bytes())  # (fake_device.py's FAKE_SHOW: the screen shows it)
     else:
         # (the raw form: width, height, format 1 (RGBA_8888), colour space, then the pixels)
         from PIL import Image

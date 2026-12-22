@@ -78,6 +78,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -116,6 +117,10 @@ CUT_WAIT = 0.3
 LAST_WAIT = 90.0
 STEP_AGE = 600.0
 KEEP_REPORTS = 20
+# WITNESS=0 (a private screen): the most it waits for the steps it cut to fix their final pictures (a step still
+# without one then is stopped), and how many of these commands' windows the state keeps (session.step's private)
+PRIVATE_WAIT = 20.0
+PRIVATE_KEEP = 200
 # A recorder that stopped (2026-12-17: it wrote its header, then nothing, and 92 actions in a row each ran a whole step
 # to end in "did not receive the marker", 234 s in all). A missed marker makes the recorder suspect; after MISSES
 # misses in a row while the ledger stood still through the step (no heartbeat: the recorder writes one a second while
@@ -498,7 +503,7 @@ class Witness:
     def child_env(self):
         # a witness further down (a launcher that is itself a witness) only passes through; the driver gets the
         # caller's environment as it was (not the config file's defaults)
-        return dict(self.setup.given, WITNESS="0")
+        return dict(self.setup.given, WITNESS="0", WITNESS_INNER="1")
 
     def run_real(self, capture):
         """Runs the real command once. capture: return its output instead of letting it through (the caller
@@ -872,7 +877,8 @@ class Witness:
         try:
             printed = session.step("ios", app, out, self.argv, say=notes.append, perform=perform, ocr=self.env.get("WITNESS_FAST") != "1",
                                    tape_env={"TAPE_QA": "1"}, timings=self.timings, typed=self.typed(), notices=notices,
-                                   probe={"pid": pid}, previous=previous, left=left, screencap=self.screencap())
+                                   probe={"pid": pid}, previous=previous, left=left, screencap=self.screencap(),
+                                   private=state.get("private"))
             self.lap_at = time.time()
             if left:
                 entry["last"] = left
@@ -884,8 +890,11 @@ class Witness:
             if self.discard(out, None):
                 self.usage.pop("run", None)
             raise
-        # the end of the step: the process (one ps call) and whether the app's last word was "inactive" (the ledger)
-        if session.ios_recording_pid(app, known=pid) != pid:
+        # the end of the step: the process (one ps call) and whether the app's last word was "inactive" (the ledger);
+        # not after a WITNESS=0 command cut it (what happened since is not this step's to say)
+        if self.cut is not None and self.cut.private:
+            pass
+        elif session.ios_recording_pid(app, known=pid) != pid:
             self.ended("crashed", "its process is gone" + ios_crash_report(app, began))
         elif ledger_state(out / "ledger.jsonl") == "inactive":
             self.ended("left", "the app went inactive: another app, the home screen or a system sheet is in front")
@@ -1042,7 +1051,8 @@ class Witness:
             printed = session.step("android", app, out, self.argv, say=notes.append, perform=perform,
                                    ocr=self.env.get("WITNESS_FAST") != "1", tape_env={"TAPE_QA": "1"},
                                    timings=self.timings, probe=probe, previous=previous, left=left, before_shot=early,
-                                   screencap=self.screencap(), ended=end, typed=self.typed(), notices=notices)
+                                   screencap=self.screencap(), ended=end, typed=self.typed(), notices=notices,
+                                   private=state.get("private"))
             if end:
                 self.ended(end["how"], end["detail"])
             self.noticed(notices)
@@ -1276,8 +1286,9 @@ class Witness:
         return (report.get("status") == "pending" and alive(report.get("pid"))
                 and time.time() - report.get("started", 0) < STEP_AGE)
 
-    def cut_pending(self):
-        """This call changes the screen: every step still settling in the background ends now."""
+    def cut_pending(self, private=False):
+        """This call changes the screen: every step still settling in the background ends now. private: a WITNESS=0
+        command (the step keeps its ledger up to this moment: session.Cut)."""
         if self.home is None or not self.steps_dir().is_dir():
             return
         try:
@@ -1285,22 +1296,103 @@ class Witness:
                 if self.settling(report):
                     cut = self.steps_dir() / f"{report['id']}.cut"
                     if not cut.exists():
-                        write_atomic(cut, json.dumps({"at": time.time(), "pid": os.getpid(), "verb": self.verb}) + "\n")
-                    self.cuts.append(self.steps_dir() / f"{report['id']}.ack")
+                        write_atomic(cut, json.dumps({"at": time.time(), "pid": os.getpid(), "verb": self.verb, "private": private}) + "\n")
+                    self.cuts.append((self.steps_dir() / f"{report['id']}.ack", report))
             if self.cuts:
                 self.cut_at = time.time()
         except OSError:
             pass
 
-    def await_cut(self):
-        """(just before the driver runs) The cut steps' final pictures, waited for at most CUT_WAIT from the cut."""
+    def await_cut(self, longest=CUT_WAIT):
+        """(just before the driver runs) The cut steps' final pictures, waited for at most `longest` from the cut. The
+        reports of the steps whose picture was not fixed by then."""
         if not self.cuts:
-            return
+            return []
         began = time.time()
-        while time.time() < self.cut_at + CUT_WAIT and not all(path.exists() for path in self.cuts):
+        while time.time() < self.cut_at + longest and not all(ack.exists() for ack, _ in self.cuts):
             time.sleep(0.01)
         self.cut_wait += time.time() - began
+        missing = [report for ack, report in self.cuts if not ack.exists()]
         self.cuts = []
+        return missing
+
+    # -- WITNESS=0: a command that opens, acts on or leaves a private screen ----------------------------------------
+    #
+    # Nothing is recorded for it, and nothing recorded may show what it shows. The recorder in the app records on
+    # between commands (Android: into the ledger on the phone; the simulator: into the ledger under runs/.ledgers), so:
+    # every step still settling in the background is cut first and its final picture waited for (PRIVATE_WAIT; a step
+    # that has none by then is stopped, its unfinished pictures removed) before the command runs; a step cut so keeps
+    # its ledger up to the cut (session.Cut private); and the steps soon after keep their ledgers only from their own
+    # markers on (session.step's private: the windows kept in the state here).
+
+    def private(self):
+        self.began = time.time()
+        self.cut_pending(private=True)
+        missing = self.await_cut(PRIVATE_WAIT)
+        if missing:
+            self.stop_uncut(missing)
+        window = self.private_window()
+        try:
+            self.run_real(capture=False)
+        finally:
+            if window:
+                self.private_window(window)
+        return self.exit_code()
+
+    def stop_uncut(self, reports):
+        """Steps cut by a WITNESS=0 command whose final pictures are still not fixed: stopped now, before the command
+        runs (their process groups: the background process left its caller's session, so its own adb and launcher
+        calls go too), their unfinished pictures removed, their reports done (not recorded)."""
+        for report in reports:
+            pid = report.get("pid")
+            try:
+                if isinstance(pid, int) and pid > 1 and pid != os.getpid():
+                    if os.getpgid(pid) == pid:
+                        os.killpg(pid, signal.SIGKILL)
+                    else:
+                        os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+            deadline = time.time() + 1.0
+            while alive(pid) and time.time() < deadline:
+                time.sleep(0.01)
+            if report.get("run"):
+                for name in ("final.png", "final.check.png", "final.ocr.json"):
+                    try:
+                        (Path(report["run"]) / name).unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            report.update(status="done", printed=False,
+                          lines=["not recorded: a WITNESS=0 command came before this step's final picture was taken: "
+                                 "the step was stopped there"])
+            try:
+                self.save_report(report)
+            except OSError:
+                pass
+
+    def private_window(self, began=None):
+        """Kept in the state for the steps after it: when this WITNESS=0 command began (began None: now; returned) or
+        ended (now), on the Mac's clock and on the simulator recorder's (CLOCK_UPTIME_RAW). Nothing in a home not made
+        yet (nothing was recorded there; None)."""
+        if not self.home.is_dir():
+            return None
+        clock = getattr(time, "CLOCK_UPTIME_RAW", time.CLOCK_MONOTONIC)
+        now = (time.time(), time.clock_gettime(clock))
+        try:
+            state = self.load_state()
+            windows = [window for window in state.get("private", []) if isinstance(window, list) and len(window) == 4]
+            if began is None:
+                began = [now[0], None, now[1], None]
+                windows.append(began)
+            else:
+                for window in windows:
+                    if window[0] == began[0] and window[2] == began[2]:
+                        window[1], window[3] = now
+            state["private"] = windows[-PRIVATE_KEEP:]
+            self.save_state(state)
+        except Exception:  # noqa: BLE001 (nothing the witness does may change the command's outcome)
+            pass
+        return began
 
     def take_finished(self):
         """The background steps that finished and were not printed yet, oldest first, now marked printed (under the
@@ -1372,7 +1464,11 @@ class Witness:
         def follow():
             while not self.cut.is_set():
                 if cut.exists():
-                    self.cut.set()
+                    try:
+                        private = json.loads(cut.read_text()).get("private", False) is not False
+                    except (OSError, ValueError, AttributeError):
+                        private = True  # (a cut that cannot be read: as a WITNESS=0 one, which keeps less)
+                    self.cut.set(private=private)
                     return
                 time.sleep(0.02)
 
@@ -1669,6 +1765,8 @@ class Witness:
         command = self.own_command()
         if command:
             return self.own(command)
+        if self.env.get("WITNESS") == "0" and not self.env.get("WITNESS_INNER") and self.home is not None:
+            return self.private()
         if self.env.get("WITNESS") == "0" or informational(self.argv):
             self.run_real(capture=False)
             return self.exit_code()

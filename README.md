@@ -186,9 +186,14 @@ claude --plugin-dir ./plugin                                   # one session, to
 
 - **Runs stay local.** Everything is written under the witness home on your machine; nothing is uploaded. Do not paste
   run dirs, tapes or pictures into tickets, PRs or external tools; quote the line that matters.
-- **`WITNESS=0`** records nothing for one command: put it in front of every command that opens, acts on or leaves a
+- **`WITNESS=0`** keeps nothing of one command in any run, tape or report: put it in front of every command that opens, acts on or leaves a
   screen with personal data (an account screen showing an e-mail, a payment form):
-  `WITNESS=0 $AGENT_DEVICE press @e7`.
+  `WITNESS=0 $AGENT_DEVICE press @e7`. It first ends a step still settling in the background, so it can take a second
+  or two.
+  - **Limit:** the recorder inside the app does not pause. Its own working ledger still holds what the private screen
+    showed: on Android in the app's private storage on the phone (`files/ledger.jsonl`), on the simulator on your Mac
+    under the witness home (`runs/.ledgers/`). To remove it, stop the app and delete that file (Android:
+    `adb shell run-as <package> rm files/ledger.jsonl`).
 - **Pruning.** `$AGENT_DEVICE witness prune --keep N` (or `--older-than DAYS`) deletes old runs of the witness home: a
   dry run that says what it would delete, unless you add `--yes`; `--list` names each run. Runs younger than an hour
   are never deleted. With `WITNESS_KEEP=N` the witness keeps the newest N runs by itself (it prunes in the background
@@ -197,17 +202,23 @@ claude --plugin-dir ./plugin                                   # one session, to
 
 ## Results from the field trial
 
-Two QA agents used the witness next to their usual tools for two weeks, on real apps, on Android phones and the iOS
-simulator. The numbers, as they are:
+Two QA agents used the witness next to their usual tools from 2026-12-14 to 12-21, on two real apps. Every recorded
+row was on one mid-range Android phone; the iOS rows of those sessions were not recorded. The numbers, as
+they are:
 
-- **995 QA rows** worked, **677 of them recorded**.
-- The tape **decided 1 row**, **added information on 7** (something real that the screenshot missed) and **confirmed
-  3**. On the rest it had nothing to add.
-- **1 wrong sentence** and **1 missed item** were reported; both were fixed.
-- The agents' own verdict per session: **the same without it in 24**, **faster with it in 3**, **slower in 1**.
-- Where it helped, it was always transient UI: a viewer that closed by itself, an optimistic label then a rollback,
-  fading video controls, a toast.
-- In the benchmark (scripted scenes with known answers), **8 to 11 of every 100** tape sentences were false.
+- **47 QA sessions, 1307 rows** worked, **827 of them recorded**.
+- The tape **decided 4 rows**, **added information on 14** (something real that the screenshot missed) and **confirmed
+  10**. On the rest it had nothing to add.
+- **2 wrong sentences** and **2 missed items** were reported. Three are fixed; the last (a QA summary that did not
+  name the screen a tap ended on) is open.
+- The agents' own answer per session to "would it have gone differently without the witness?": **the same in 39**,
+  **slower without it in 4**, **faster without it in 3** (sessions on the older, blocking mode that added ~4 s a
+  press), **different in 1**.
+- Where it helped, it was always UI a screenshot cannot hold: a viewer that closed by itself, an optimistic label then
+  a rollback, fading video controls, a toast, a gesture where the screen ended where it started (a sheet that moved
+  ~7 dp and sprang back), and the saved before-state of earlier runs, which settled a disputed FAIL after the fact.
+- In the benchmark audits (scripted scenes, real web pages and real-app steps), **8 to 11 of every 100** tape
+  sentences were false.
 
 So: a narrow tool. Keep it on for flows with transient UI, read the QA summary, and keep trusting the screen.
 
@@ -238,7 +249,7 @@ writes a run dir's tape again by hand.
 | `UDID` | the iOS simulator (or `--udid` in the command) |
 | `WITNESS_PLATFORM` | `android` or `ios`, when the command and the variables above do not say |
 | `WITNESS_APP` | the package or bundle id to record; default: the app opened last through the witness |
-| `WITNESS=0` | record nothing, only pass commands through |
+| `WITNESS=0` | keep nothing of this command in any run, only pass it through (see Privacy for the limit) |
 | `WITNESS_WAIT` | `async` (default): return when the driver returns, the step finishes in the background; `sync`: wait for the step |
 | `WITNESS_OUT` | `stderr` (default), `stdout` or `both`: where the `[tape]` lines go (stdout only when it is safe) |
 | `WITNESS_FAST=1` | skip the text reading of the pictures |

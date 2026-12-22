@@ -751,6 +751,18 @@ class Simulator(Phone):
         self.assertTrue((self.run_of(result) / "action.txt").read_text().startswith("type more words\n"))
         self.assertIn("fake type: ok typed more words", (self.run_of(result) / "outcome.txt").read_text())
 
+    def test_what_a_private_command_shows_is_not_in_the_next_steps_ledger(self):
+        canary = "PRIVATE-CANARY-ios"
+        self.witness("open", APP)
+        self.witness("press", "@e1", WITNESS_SCREENCAP="0")
+        self.witness("press", "@e9", WITNESS="0", FAKE_SHOW=f"{APP}:{canary}")
+        self.witness("back", WITNESS="0", FAKE_SHOW=APP)
+        result = self.witness("press", "@e3", WITNESS_SCREENCAP="0")
+        run = Path(self.tape_lines(result)[-1].split("recorded: ")[1].rsplit("/tape.txt", 1)[0])
+        self.assertIn(canary, (self.tmp / f"ledgers/{APP}.ledger.jsonl").read_text(), "(the recorder did record it)")
+        self.assertNotIn('"f":950', (run / "ledger.jsonl").read_text(), "kept from the step's marker on")
+        self.assertEqual([str(path) for path in self.field.rglob("*") if path.is_file() and canary.encode() in path.read_bytes()], [])
+
     def test_the_platform(self):
         witness = load_witness_module()
         for argv, env, expected in (([], {}, "android"), ([], {"UDID": "x"}, "ios"), ([], {"UDID": "x", "ANDROID_SERIAL": "y"}, "android"),
@@ -1023,6 +1035,30 @@ class IosUnits(unittest.TestCase):
         (folder / "ledger.jsonl").write_bytes(data.replace(b'{"f":12,', b'{"f":12', 1))
         self.assertIsNone(session.ios_part(folder / "ledger.jsonl", since, 120.0)[0])
 
+    def test_a_private_command_in_the_ledger_kept(self):
+        """WITNESS=0: an event from a private command's span is not carried into a later step's ledger, and a step cut
+        by one keeps the ledger only up to the size at the cut."""
+        import session
+        folder = Path(tempfile.mkdtemp(prefix="witness-test-"))
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        data, since = self.ledger()
+        (folder / "ledger.jsonl").write_bytes(data)
+        kept, _ = session.ios_part(folder / "ledger.jsonl", since, 120.0, spans=[(110.0, 111.0)])
+        self.assertNotIn(b'"kind":"touch"', kept, "the touch on the private screen")
+        self.assertIn(b'"decl"', kept)
+        self.assertEqual(session.ios_part(folder / "ledger.jsonl", since, 120.0, spans=[(112.0, None)])[0],
+                         session.ios_part(folder / "ledger.jsonl", since, 120.0)[0], "a span after the touch takes nothing away")
+        cache = folder / "replay.json"
+        session.ios_part(folder / "ledger.jsonl", since, 115.0, cache, spans=[(110.0, 111.0)])
+        self.assertNotIn(b'"kind":"touch"', session.ios_part(folder / "ledger.jsonl", since, 120.0, cache)[0], "nor through the replay kept")
+        kept, _ = session.ios_part(folder / "ledger.jsonl", since, 140.0, through=since)
+        self.assertEqual([json.loads(line)["t"] for line in kept.splitlines() if line.startswith(b'{"f"') and b'"key"' not in line],
+                         [float(second) for second in range(151, 161)], "through: every frame before the size `since` replayed")
+        limit = data.index(b'{"f":55,')
+        kept, part = session.ios_part(folder / "ledger.jsonl", since, 120.0, limit=limit + 5)
+        self.assertTrue(kept.endswith(data[data.index(b'{"f":21,'):limit]), "up to the last whole line before the limit")
+        self.assertEqual(part, data[since:limit])
+
     def test_a_secure_field_holding_a_text(self):
         import session
         bullets = "\u2022" * 6
@@ -1172,7 +1208,7 @@ class Async(Phone):
 
     def pending_run(self, result):
         line = self.tape_lines(result)[-1]
-        self.assertRegex(line, r"^\[tape\] pending: \S+/runs/\d{8}-\d{6}-\w+ settles in the background \(async\)")
+        self.assertRegex(line, r"^\[tape\] pending: \S+/runs/\d{8}-\d{6}-[\w-]+ settles in the background \(async\)")
         return Path(line.split("pending: ")[1].split(" settles")[0])
 
     def row(self, run):
@@ -1241,6 +1277,100 @@ class Async(Phone):
         self.assertLessEqual(later.get("seconds_cut_wait", 0), 0.4, "the next action waited at most ~0.3 s for it")
         self.assertIn('"what":"press @e3"', (Path(later["run"]) / "ledger.jsonl").read_text())
 
+    CANARY = "PRIVATE-CANARY-7f3a"
+
+    def private_scene(self):
+        """A step still settling (the app keeps drawing), then `WITNESS=0 press @e9` opens a screen with CANARY on it,
+        which stays up until the step would have settled on it, then `WITNESS=0 back` closes it. The cut step's run.
+        (Pictures through the launcher, whose fake writes what the screen shows into them.)"""
+        self.env["WITNESS_SCREENCAP"] = "0"
+        self.witness("press", "@e1")
+        self.witness("witness", "last", "--wait")  # (attached, settled)
+        moving = threading.Event()
+
+        def move():
+            for n in range(60):
+                if moving.wait(0.05):
+                    return
+                with open(self.phone / APP / "files/ledger.jsonl", "a") as ledger:
+                    ledger.write('{"f":%d,"t":411131.6,"ch":{"7":{"x":%d}}}\n' % (900 + n, n))
+
+        mover = threading.Thread(target=move)
+        mover.start()
+        self.addCleanup(moving.set)
+        cut = self.pending_run(self.witness("press", "@e2"))
+        private = self.witness("press", "@e9", WITNESS="0", FAKE_SHOW=f"{APP}:{self.CANARY}")
+        self.assertEqual((private.stdout, private.stderr, private.returncode), ("fake press: ok\n", "fake press: note\n", 0))
+        moving.set()
+        mover.join()
+        self.witness("witness", "last", "--wait")  # (the cut step, done; uncut, it would settle on the private screen now)
+        closed = self.witness("back", WITNESS="0", FAKE_SHOW=APP)
+        self.assertEqual((closed.stdout, closed.returncode), ("fake back: ok\n", 0))
+        return cut
+
+    def test_a_private_command_first_ends_a_step_still_settling(self):
+        cut = self.private_scene()
+        calls = self.calls("device.log")
+        private = calls.index(["press", "@e9"])
+        shots = [index for index, call in enumerate(calls) if call[:1] == ["screenshot"] and call[1].startswith(str(cut))]
+        self.assertTrue(shots)
+        self.assertLess(max(shots), private, "the cut step took its last picture before the private command ran")
+        acks = list((self.field / "lab/.witness-steps").glob("*.ack"))
+        self.assertEqual(len(acks), 1)
+        self.assertLessEqual(acks[0].stat().st_mtime, float((self.phone / "shown-at").read_text()), "its final picture fixed first")
+        row = self.row(cut)
+        self.assertEqual((row["cut"], row["error"]), (True, None))
+        ledger = (cut / "ledger.jsonl").read_text()
+        self.assertIn('"what":"press @e2"', ledger)
+        self.assertNotIn(self.CANARY, ledger)
+        self.assertNotIn('"f":950', ledger, "no frame from the private command on")
+        self.assertTrue((cut / "tape.txt").exists())
+        self.assertNotIn(self.CANARY.encode(), (cut / "final.png").read_bytes())
+
+    def test_what_a_private_command_shows_is_never_kept(self):
+        self.private_scene()
+        run = self.pending_run(self.witness("press", "@e3"))
+        last = self.witness("witness", "last", "--wait")
+        self.assertRegex(last.stdout, re.escape(f"[earlier press {run.name}] ") + r"recorded: .*/tape\.txt")
+        ledger = (run / "ledger.jsonl").read_text()
+        self.assertIn('"what":"press @e3"', ledger)
+        self.assertNotIn('"f":950', ledger, "the step soon after keeps its ledger from its own marker on")
+        self.assertIn(self.CANARY, (self.phone / APP / "files/ledger.jsonl").read_text(), "(the recorder on the phone did record it)")
+        leaked = [str(path) for path in self.field.rglob("*") if path.is_file() and self.CANARY.encode() in path.read_bytes()]
+        self.assertEqual(leaked, [])
+        windows = json.loads((self.field / "lab/.witness-state.json").read_text())["private"]
+        self.assertEqual(len(windows), 2)
+        self.assertTrue(all(window[1] is not None and window[3] is not None for window in windows))
+
+    def test_a_private_command_stops_a_step_that_does_not_fix_its_picture(self):
+        """A cut step whose final picture is not fixed within PRIVATE_WAIT is stopped before the private command runs."""
+        witness = load_witness_module()
+        home = self.field / "lab"
+        steps = home / ".witness-steps"
+        steps.mkdir(parents=True, exist_ok=True)
+        run = home / "runs/20261222-000000-press"
+        run.mkdir(parents=True)
+        (run / "final.png").write_bytes(b"picture")
+        stuck = subprocess.Popen([sys.executable, "-c", "import os, time; os.setsid(); time.sleep(60)"])
+        self.addCleanup(stuck.kill)
+        time.sleep(0.2)
+        report = {"id": "1-stuck", "verb": "press", "run": str(run), "pid": stuck.pid, "started": time.time(), "status": "pending",
+                  "lines": [], "printed": False}
+        (steps / "1-stuck.json").write_text(json.dumps(report))
+        call = witness.Witness(["press", "@e9"], dict(self.env, WITNESS="0"))
+        self.assertEqual(call.home, home)
+        call.cut_pending(private=True)
+        self.assertTrue((steps / "1-stuck.cut").exists())
+        self.assertTrue(json.loads((steps / "1-stuck.cut").read_text())["private"])
+        missing = call.await_cut(0.2)
+        self.assertEqual([entry["id"] for entry in missing], ["1-stuck"])
+        call.stop_uncut(missing)
+        self.assertIsNotNone(stuck.wait(timeout=5), "stopped")
+        self.assertFalse((run / "final.png").exists(), "its unfinished picture removed")
+        saved = json.loads((steps / "1-stuck.json").read_text())
+        self.assertEqual(saved["status"], "done")
+        self.assertIn("WITNESS=0", saved["lines"][0])
+
     def test_a_dead_recorder_found_in_the_background(self):
         """The misses are counted by the background steps (each beside the next call's own, which cuts it), in the
         shared state: the recorder is attached once more, then said not running once, by the call in front; later
@@ -1266,6 +1396,40 @@ class Async(Phone):
         self.assertPassedThrough(result, "back")
         self.assertEqual(self.tape_lines(result), [])
         self.assertEqual((self.usage()[-1]["recorder"], self.usage()[-1]["mode"]), ("not running", "async"))
+
+
+class PrivateUnits(unittest.TestCase):
+    """WITNESS=0: what session.py keeps of the ledger around a private command."""
+
+    def test_the_ledger_up_to_the_cut(self):
+        import session
+        data = b'{"f":1,"t":1.0}\n{"f":2,"t":2.0}\n{"f":3,"t":3.0}\n'
+        self.assertEqual(session.kept_until(data, 0, None), data)
+        self.assertEqual(session.kept_until(data, 0, 20), b'{"f":1,"t":1.0}\n', "a line cut short is not kept")
+        self.assertEqual(session.kept_until(data, 100, 116), b'{"f":1,"t":1.0}\n', "from the offset the data begins at")
+        self.assertEqual(session.kept_until(data, 100, 50), b"")
+        self.assertEqual(session.kept_until(data, 0, 0), b"")
+
+    def test_from_the_steps_own_marker(self):
+        import session
+        lines = [b'{"f":9,"t":9.0,"new":[{"id":950,"txt":"secret"}]}', b'{"f":9,"t":9.9,"gone":[950]}', b'{"perf":{"t":9.95}}',
+                 b'{"f":9,"t":9.97,"key":1,"new":[]}', b'{"ev":{"what":"press @e3","kind":"action","t":10.0}}', b'{"f":10,"t":10.2,"ch":{}}']
+        data = b"\n".join(lines) + b"\n"
+        self.assertEqual(session.from_own_marker(data), b"\n".join(lines[3:]) + b"\n")
+        no_key = b"\n".join(lines[:3] + lines[4:]) + b"\n"
+        self.assertEqual(session.from_own_marker(no_key), b"\n".join(lines[4:]) + b"\n", "no keyframe: from the marker")
+        self.assertEqual(session.from_own_marker(b"".join(lines[:2])), b"".join(lines[:2]), "no marker: as it is (the step stops)")
+
+    def test_soon_after_a_private_command(self):
+        import session
+        now = 10000.0
+        self.assertFalse(session.after_private(None, now))
+        self.assertFalse(session.after_private([[now - 500, now - 400, 1.0, 2.0]], now))
+        self.assertTrue(session.after_private([[now - 500, now - 100, 1.0, 2.0]], now))
+        self.assertTrue(session.after_private([[now - 5, None, 1.0, None]], now), "one still running")
+        self.assertFalse(session.after_private([[now - 5000, None, 1.0, None]], now), "one that never ended, long ago")
+        self.assertTrue(session.after_private([["?"]], now), "one that cannot be read")
+        self.assertEqual(session.private_spans([[now - 5, now - 4, 1.0, 2.0], [now - 3, None, 3.0, None], ["?"]]), [(1.0, 2.0), (3.0, None)])
 
 
 class Trim(unittest.TestCase):
