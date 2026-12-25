@@ -1,12 +1,12 @@
 {
   "name": "mobile-qa-witness",
   "version": "0.1.0",
-  "homepage": "https://github.com/milad9005/ui-witness",
-  "repository": "https://github.com/milad9005/ui-witness",
+  "homepage": "https://github.com/miladshabanii/ui-witness",
+  "repository": "https://github.com/miladshabanii/ui-witness",
   "license": "MIT",
   "description": "Rules and a context hook for AI agents doing mobile QA through the witness, a second witness that records a text tape of each UI action (agent-device; Android debuggable builds, iOS simulator experimental).",
   "author": {
-    "name": "milad9005"
+    "name": "miladshabanii"
   },
   "keywords": [
     "mobile",

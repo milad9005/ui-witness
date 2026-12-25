@@ -32,7 +32,7 @@ Android SDK's platform-tools). The release tree ships the Android recorder prebu
 the source commit they were built from, and `witness doctor` checks them.
 
 ```sh
-git clone https://github.com/milad9005/ui-witness.git && cd ui-witness
+git clone https://github.com/miladshabanii/ui-witness.git && cd ui-witness
 pipx install -e .                 # or: python3 -m pip install -e .
 ```
 
@@ -146,7 +146,7 @@ then read the tape; never decide on the tape alone.
 ```sh
 claude --plugin-dir ./plugin                                   # one session, to try it
 # or, from Claude Code, with this repository as a marketplace:
-/plugin marketplace add milad9005/ui-witness
+/plugin marketplace add miladshabanii/ui-witness
 /plugin install mobile-qa-witness@ui-witness
 ```
 

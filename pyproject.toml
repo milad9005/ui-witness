@@ -17,7 +17,7 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/milad9005/ui-witness"
+Homepage = "https://github.com/miladshabanii/ui-witness"
 
 [project.scripts]
 witness = "witness_cli:main"
